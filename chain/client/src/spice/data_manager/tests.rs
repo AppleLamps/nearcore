@@ -6,6 +6,8 @@ use near_primitives::sharding::{ReceiptProof, ShardProof};
 use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataIdentifier};
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, ShardId, SpiceChunkId};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -619,4 +621,211 @@ fn produced_item_becomes_servable_and_expires() {
     assert!(codes.contains(&code_hash));
     assert_eq!(served[&requester], 10);
     assert_eq!(manager.expire_through(7).len(), 1);
+}
+
+#[test]
+fn scheduler_orders_by_instant_then_lane() {
+    let fake_clock = FakeClock::default();
+    let now = fake_clock.now();
+    let early = DataId::Witness(chunk(1, 0));
+    let priority = DataId::Witness(chunk(2, 0));
+    let background = DataId::Witness(chunk(3, 0));
+    let same_instant = scheduler::add_duration(now, Duration::seconds(2));
+    let mut scheduler = DeadlineScheduler::default();
+    scheduler.arm(background.clone(), same_instant, Lane::Background);
+    scheduler.arm(priority.clone(), same_instant, Lane::Priority);
+    scheduler.arm(
+        early.clone(),
+        scheduler::add_duration(now, Duration::seconds(1)),
+        Lane::Background,
+    );
+
+    assert!(scheduler.pop_due(now).is_empty());
+    assert_eq!(
+        scheduler.pop_due(same_instant),
+        vec![
+            (early, scheduler::add_duration(now, Duration::seconds(1))),
+            (priority, same_instant),
+            (background, same_instant)
+        ]
+    );
+}
+
+#[test]
+fn rearm_supersedes_the_stale_deadline() {
+    let fake_clock = FakeClock::default();
+    let now = fake_clock.now();
+    let id = DataId::Witness(chunk(1, 0));
+    let mut manager = SpiceDataManager::default();
+    manager.insert(id.clone(), Item::Fetch(coded_fetch_item(encoder(), 1)));
+    let first = scheduler::add_duration(now, Duration::seconds(1));
+    let second = scheduler::add_duration(now, Duration::seconds(2));
+    manager.scheduler.arm(id.clone(), first, Lane::Priority);
+    manager.scheduler.arm(id.clone(), second, Lane::Priority);
+    let Some(Item::Fetch(item)) = manager.get_mut(&id) else {
+        panic!("fetch item is missing");
+    };
+    item.next_deadline = Some(second);
+
+    assert!(manager.due_items(first).is_empty());
+    assert_eq!(manager.due_items(second), vec![id]);
+}
+
+#[test]
+fn due_items_discards_a_removed_item() {
+    let fake_clock = FakeClock::default();
+    let now = fake_clock.now();
+    let id = DataId::Witness(chunk(1, 0));
+    let mut manager = SpiceDataManager::default();
+    manager.insert(id.clone(), Item::Fetch(coded_fetch_item(encoder(), 1)));
+    manager.scheduler.arm(id.clone(), now, Lane::Priority);
+    manager.items.remove(&id);
+
+    assert!(manager.due_items(now).is_empty());
+}
+
+#[test]
+fn due_items_discards_an_item_that_stopped_collecting() {
+    let fake_clock = FakeClock::default();
+    let now = fake_clock.now();
+    let id = DataId::Witness(chunk(1, 0));
+    let mut manager = SpiceDataManager::default();
+    manager.insert(id.clone(), Item::Fetch(coded_fetch_item(encoder(), 1)));
+    manager.scheduler.arm(id.clone(), now, Lane::Priority);
+    let Some(Item::Fetch(item)) = manager.get_mut(&id) else {
+        panic!("fetch item is missing");
+    };
+    item.next_deadline = Some(now);
+    item.state = FetchState::Need;
+
+    assert!(manager.due_items(now).is_empty());
+}
+
+#[test]
+fn due_items_discards_a_superseded_instant() {
+    let fake_clock = FakeClock::default();
+    let now = fake_clock.now();
+    let id = DataId::Witness(chunk(1, 0));
+    let mut manager = SpiceDataManager::default();
+    manager.insert(id.clone(), Item::Fetch(coded_fetch_item(encoder(), 1)));
+    manager.scheduler.arm(id.clone(), now, Lane::Priority);
+    let Some(Item::Fetch(item)) = manager.get_mut(&id) else {
+        panic!("fetch item is missing");
+    };
+    item.next_deadline = Some(scheduler::add_duration(now, Duration::seconds(1)));
+
+    assert!(manager.due_items(now).is_empty());
+}
+
+#[test]
+fn backoff_is_geometric_and_stops_at_the_cap() {
+    let config = TimingConfig {
+        backoff_base: Duration::milliseconds(100),
+        backoff_multiplier: 2,
+        backoff_cap: Duration::milliseconds(350),
+        jitter_frac: 0.0,
+        ..TimingConfig::default()
+    };
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut backoff = Backoff::default();
+
+    assert_eq!(backoff.next_interval(&config, &mut rng), Duration::milliseconds(100));
+    assert_eq!(backoff.next_interval(&config, &mut rng), Duration::milliseconds(200));
+    assert_eq!(backoff.next_interval(&config, &mut rng), Duration::milliseconds(350));
+    assert_eq!(backoff.next_interval(&config, &mut rng), Duration::milliseconds(350));
+}
+
+#[test]
+fn backoff_jitter_stays_in_bounds_and_nonnegative() {
+    let config = TimingConfig {
+        backoff_base: Duration::milliseconds(100),
+        backoff_cap: Duration::milliseconds(100),
+        jitter_frac: 0.25,
+        ..TimingConfig::default()
+    };
+    let mut rng = StdRng::seed_from_u64(11);
+
+    for _ in 0..1_000 {
+        let interval = Backoff::default().interval(&config, &mut rng);
+        assert!(interval >= Duration::milliseconds(75));
+        assert!(interval <= Duration::milliseconds(125));
+        assert!(interval >= Duration::ZERO);
+    }
+}
+
+#[test]
+fn request_timeout_wins_over_a_longer_backoff() {
+    let fake_clock = FakeClock::default();
+    let now = fake_clock.now();
+    let id = DataId::Witness(chunk(1, 0));
+    let mut manager = SpiceDataManager::default();
+    manager.timing = TimingConfig {
+        request_timeout: Duration::seconds(1),
+        backoff_base: Duration::seconds(5),
+        backoff_cap: Duration::seconds(5),
+        jitter_frac: 0.0,
+        ..TimingConfig::default()
+    };
+    let mut item = coded_fetch_item(encoder(), 1);
+    item.in_flight.push(InFlightRequest {
+        source: account("source.near"),
+        sent_at: now,
+        ordinals: vec![0],
+    });
+    manager.insert(id.clone(), Item::Fetch(item));
+    let mut rng = StdRng::seed_from_u64(13);
+
+    assert!(manager.rearm(&id, now, &mut rng, true));
+    let Some(Item::Fetch(item)) = manager.get(&id) else {
+        panic!("fetch item is missing");
+    };
+    assert_eq!(item.next_deadline, Some(scheduler::add_duration(now, Duration::seconds(1))));
+}
+
+#[test]
+fn timeout_triggered_rearm_does_not_advance_backoff() {
+    let fake_clock = FakeClock::default();
+    let now = fake_clock.now();
+    let id = DataId::Witness(chunk(1, 0));
+    let mut manager = SpiceDataManager::default();
+    manager.timing = TimingConfig {
+        request_timeout: Duration::seconds(1),
+        backoff_base: Duration::seconds(5),
+        backoff_cap: Duration::seconds(10),
+        jitter_frac: 0.0,
+        ..TimingConfig::default()
+    };
+    let mut item = coded_fetch_item(encoder(), 1);
+    item.in_flight.push(InFlightRequest {
+        source: account("source.near"),
+        sent_at: now,
+        ordinals: vec![0, 1],
+    });
+    assert!(item.has_in_flight_request_for(Some(1)));
+    assert!(!item.has_in_flight_request_for(Some(2)));
+    manager.insert(id.clone(), Item::Fetch(item));
+    let mut rng = StdRng::seed_from_u64(17);
+    assert!(manager.rearm(&id, now, &mut rng, true));
+
+    fake_clock.advance(Duration::seconds(1));
+    assert_eq!(manager.due_items(fake_clock.now()), vec![id.clone()]);
+    let attempts = {
+        let Some(Item::Fetch(item)) = manager.get_mut(&id) else {
+            panic!("fetch item is missing");
+        };
+        let timed_out = item.take_timed_out_requests(fake_clock.now(), Duration::seconds(1));
+        assert_eq!(timed_out.len(), 1);
+        item.in_flight.push(InFlightRequest {
+            source: account("replacement.near"),
+            sent_at: fake_clock.now(),
+            ordinals: vec![0, 1],
+        });
+        item.backoff.attempts()
+    };
+
+    assert!(manager.rearm(&id, fake_clock.now(), &mut rng, false));
+    let Some(Item::Fetch(item)) = manager.get(&id) else {
+        panic!("fetch item is missing");
+    };
+    assert_eq!(item.backoff.attempts(), attempts);
 }

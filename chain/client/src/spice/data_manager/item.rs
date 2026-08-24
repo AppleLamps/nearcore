@@ -1,5 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use near_async::time::{Clock, Instant};
+use super::Backoff;
+use near_async::time::{Clock, Duration, Instant};
 use near_primitives::hash::CryptoHash;
 use near_primitives::reed_solomon::{
     InsertPartResult, ReedSolomonEncoder, ReedSolomonEncoderDeserialize,
@@ -10,9 +11,11 @@ use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataIdentif
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::mem::replace;
 use std::sync::Arc;
+use time::ext::InstantExt;
 
 #[derive(Debug, Clone, BorshSerialize, BorshDeserialize)]
 pub(crate) enum SpiceData {
@@ -102,6 +105,27 @@ pub(crate) enum Lane {
     Background,
 }
 
+impl Lane {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Background => 0,
+            Self::Priority => 1,
+        }
+    }
+}
+
+impl Ord for Lane {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for Lane {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 pub(crate) enum Item {
     /// Produced by others; we fetch it.
     Fetch(FetchItem),
@@ -169,9 +193,23 @@ pub(crate) struct FetchItem {
     /// Commitments rejected for this item — a failed consumer verdict or a garbage
     /// decode. Parts under them are rejected on arrival.
     pub(crate) banned_commitments: HashSet<SpiceDataCommitment>,
+    /// Pull requests currently awaiting a response.
+    pub(crate) in_flight: Vec<InFlightRequest>,
+    /// Retry ladder position. Deadlines themselves live in the manager's scheduler.
+    pub(crate) backoff: Backoff,
     /// When the first unit arrived; `None` until then. Anchors the wait-for-push grace
     /// clock.
     pub(crate) first_unit_at: Option<Instant>,
+    /// The live scheduler entry. Older heap entries are discarded when they pop.
+    pub(crate) next_deadline: Option<Instant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InFlightRequest {
+    pub(crate) source: AccountId,
+    pub(crate) sent_at: Instant,
+    /// Requested ordinals; empty means the whole blob.
+    pub(crate) ordinals: Vec<u64>,
 }
 
 impl FetchItem {
@@ -186,7 +224,10 @@ impl FetchItem {
             height,
             anchor,
             banned_commitments: HashSet::new(),
+            in_flight: Vec::new(),
+            backoff: Backoff::default(),
             first_unit_at: None,
+            next_deadline: None,
         }
     }
 
@@ -202,7 +243,10 @@ impl FetchItem {
             height,
             anchor,
             banned_commitments: HashSet::new(),
+            in_flight: Vec::new(),
+            backoff: Backoff::default(),
             first_unit_at: None,
+            next_deadline: None,
         }
     }
 
@@ -212,6 +256,31 @@ impl FetchItem {
         }
         self.state = FetchState::Collecting(assembly);
         true
+    }
+
+    pub(crate) fn has_in_flight_request_for(&self, ordinal: Option<u64>) -> bool {
+        self.in_flight.iter().any(|request| match ordinal {
+            Some(ordinal) => request.ordinals.contains(&ordinal),
+            None => request.ordinals.is_empty(),
+        })
+    }
+
+    /// Removes requests whose timeout has elapsed so the caller can report their sources.
+    pub(crate) fn take_timed_out_requests(
+        &mut self,
+        now: Instant,
+        request_timeout: Duration,
+    ) -> Vec<InFlightRequest> {
+        let mut timed_out = Vec::new();
+        self.in_flight.retain(|request| {
+            if now.signed_duration_since(request.sent_at) >= request_timeout {
+                timed_out.push(request.clone());
+                false
+            } else {
+                true
+            }
+        });
+        timed_out
     }
 
     pub(crate) fn insert_verified_coded_part(

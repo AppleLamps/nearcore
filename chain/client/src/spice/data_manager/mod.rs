@@ -5,24 +5,40 @@
 
 mod fetchable;
 mod item;
+mod scheduler;
 
 pub(crate) use fetchable::{DataKind, FetchContext, Interest};
 pub(crate) use item::{
     AssembledData, Assembly, AssemblyError, CodedTracker, CompletedCodedData, DataAttribution,
-    DataId, FetchItem, FetchState, Item, Lane, PartInsertResult, ProduceItem, ProduceState,
-    SpiceData, TransferUnit,
+    DataId, FetchItem, FetchState, InFlightRequest, Item, Lane, PartInsertResult, ProduceItem,
+    ProduceState, SpiceData, TransferUnit,
 };
+use near_async::time::Instant;
 use near_primitives::types::{BlockHeight, SpiceChunkId};
+use rand::Rng;
+pub(crate) use scheduler::{Backoff, DeadlineScheduler, TimingConfig};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::take;
 use std::ops::Bound::{Excluded, Included};
 
 /// Owns the lifecycle state and height index for every SPICE data item.
-#[derive(Default)]
 pub(crate) struct SpiceDataManager {
     items: HashMap<DataId, Item>,
     items_by_height: BTreeMap<BlockHeight, Vec<DataId>>,
+    scheduler: DeadlineScheduler,
+    timing: TimingConfig,
+}
+
+impl Default for SpiceDataManager {
+    fn default() -> Self {
+        Self {
+            items: HashMap::new(),
+            items_by_height: BTreeMap::new(),
+            scheduler: DeadlineScheduler::default(),
+            timing: TimingConfig::default(),
+        }
+    }
 }
 
 impl SpiceDataManager {
@@ -121,6 +137,55 @@ impl SpiceDataManager {
             }
         }
         expired
+    }
+
+    /// Arms the next retry at the earlier of the backoff and oldest request timeout.
+    /// Timeout-triggered retries pass `advance_backoff = false`.
+    pub(crate) fn rearm<R: Rng + ?Sized>(
+        &mut self,
+        id: &DataId,
+        now: Instant,
+        rng: &mut R,
+        advance_backoff: bool,
+    ) -> bool {
+        let Some(Item::Fetch(item)) = self.items.get_mut(id) else {
+            return false;
+        };
+        if !matches!(item.state, FetchState::Collecting(_)) {
+            return false;
+        }
+
+        let backoff = if advance_backoff {
+            item.backoff.next_interval(&self.timing, rng)
+        } else {
+            item.backoff.interval(&self.timing, rng)
+        };
+        let backoff_at = scheduler::add_duration(now, backoff);
+        let timeout_at = item
+            .in_flight
+            .iter()
+            .map(|request| scheduler::add_duration(request.sent_at, self.timing.request_timeout))
+            .min();
+        let at = timeout_at.map_or(backoff_at, |timeout| timeout.min(backoff_at));
+        item.next_deadline = Some(at);
+        let lane = item.lane;
+        self.scheduler.arm(id.clone(), at, lane);
+        true
+    }
+
+    /// Returns due entries that still match a collecting item's live deadline.
+    pub(crate) fn due_items(&mut self, now: Instant) -> Vec<DataId> {
+        self.scheduler
+            .pop_due(now)
+            .into_iter()
+            .filter_map(|(id, at)| {
+                let Item::Fetch(item) = self.items.get(&id)? else {
+                    return None;
+                };
+                (matches!(item.state, FetchState::Collecting(_)) && item.next_deadline == Some(at))
+                    .then_some(id)
+            })
+            .collect()
     }
 }
 
