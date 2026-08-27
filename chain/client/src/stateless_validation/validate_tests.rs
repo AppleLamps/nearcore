@@ -1096,3 +1096,50 @@ fn v2_deploys_resolves_anchored_db_row() {
         "deploys signed by the non-anchored canonical producer must be rejected"
     );
 }
+
+// ---------------------------------------------------------------------------
+// SECURITY AUDIT PoC (local only - do not commit)
+// ---------------------------------------------------------------------------
+
+/// PoC: `validate_partial_encoded_contract_deploys` performs no bound check on
+/// either `encoded_length` or the part payload size, unlike the sibling
+/// `validate_partial_encoded_state_witness` which caps both. A chunk producer
+/// can therefore have every contract-deploys part owner on its shard retain an
+/// arbitrarily large `data` blob in the tracker LRU, and can force a
+/// `Vec::with_capacity(encoded_length)` of up to `MAX_ENCODED_LENGTH` (512 MiB)
+/// inside `reed_solomon_decode`.
+#[test]
+fn poc_deploys_oversized_encoded_length_and_part_are_accepted() {
+    let (chain, _epoch_manager, _runtime, signer) = setup(Clock::real());
+    let genesis_hash = *chain.genesis().hash();
+    let genesis_height = chain.genesis().height();
+    let shard_id = ShardId::new(0);
+    let epoch_id = chain.epoch_manager.get_epoch_id_from_prev_block(&genesis_hash).unwrap();
+    let key = ChunkProductionKey { shard_id, epoch_id, height_created: genesis_height + 1 };
+
+    // 512 MiB - 1: the largest value `reed_solomon_decode` will still act on.
+    let huge_encoded_length: usize = 512 * 1024 * 1024 - 1;
+    // An 8 MiB payload; nothing in the validation path bounds this.
+    let huge_part = vec![0u8; 8 * 1024 * 1024].into_boxed_slice();
+
+    let deploys = PartialEncodedContractDeploys::new(
+        key,
+        PartialEncodedContractDeploysPart {
+            part_ord: 0,
+            data: huge_part,
+            encoded_length: huge_encoded_length,
+        },
+        genesis_hash,
+        CryptoHash::default(),
+        signer.as_ref(),
+        pre_kickout_version(),
+    );
+
+    let store = chain.chain_store().store();
+    let result =
+        validate_partial_encoded_contract_deploys(chain.epoch_manager.as_ref(), &deploys, &store);
+    assert!(
+        matches!(result, Ok(ChunkRelevance::Relevant)),
+        "PoC: oversized contract-deploys part was accepted by validation; got {result:?}"
+    );
+}
